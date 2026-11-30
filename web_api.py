@@ -10,7 +10,7 @@ import menu
 MAX_CLIENTES = 4
 MAX_REQUISICAO = 4096
 TEMPO_MAXIMO_REQUISICAO_MS = 3000
-CAMINHOS_PAGINA = ('web/index.html', '/web/index.html')
+CAMINHOS_PAGINA = ('/index.html', 'index.html')
 ERROS_SEM_DADOS = (11, 35, 10035)  # EAGAIN / EWOULDBLOCK
 
 
