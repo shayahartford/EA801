@@ -6,6 +6,7 @@ from machine import Pin, PWM, I2C, time_pulse_us
 from math import atan2, degrees
 import menu
 from menu import menu_principal, horarios
+import web_api
 
 
 # =========================================================
@@ -22,8 +23,8 @@ STBY = Pin(20, Pin.OUT)
 MOTOR_FWD = Pin(4, Pin.OUT)
 MOTOR_BWD = Pin(9, Pin.OUT)
 MOTOR_PWM = PWM(Pin(8))
-MOTOR_PWM.freq(1000)
-VELOCIDADE_MOTOR = 40000  # 0 a 65535
+MOTOR_PWM.freq(10)
+VELOCIDADE_MOTOR = 30000  # 0 a 65535
 
 led = Pin(11, Pin.OUT)
 led.value(0)
@@ -34,7 +35,7 @@ oled = menu.oled
 # Quantidade de camaras a avancar em cada alimentacao automatica.
 # Ajuste caso o significado de Pouco/Medio/Muito no menu seja diferente.
 PORCOES_POR_QUANTIDADE = {"Pouco": 1, "Medio": 2, "Muito": 3}
-ANGULO_POR_CAMARA = 120.0
+ANGULO_POR_CAMARA = 60.0
 
 # Configuracao do HMC5883L. O sensor fica fixo na estrutura e um ima
 # permanente acompanha o disco. A geometria precisa ser calibrada.
@@ -47,11 +48,14 @@ time.sleep_ms(100)
 
 # Se o angulo medido diminuir quando o disco gira no sentido escolhido,
 # altere para -1. A leitura deve ser validada na montagem real.
-SINAL_ROTACAO_SENSOR = 1
+SINAL_ROTACAO_SENSOR = -1
 # Descarta saltos impossiveis entre duas amostras consecutivas.
-MAX_VARIACAO_LEITURA_GRAUS = 45.0
+MAX_VARIACAO_LEITURA_GRAUS = 90.0
 INTERVALO_LEITURA_MAG_MS = 20
 TEMPO_MAXIMO_ROTACAO_AUTO_MS = 60000  # protecao contra ausencia de progresso angular
+# Seguranca: se o manual for iniciado pelo painel web e o comando de parada nao
+# chegar (aba fechada, Wi-Fi caiu), o motor desliga sozinho apos este tempo.
+TEMPO_MAXIMO_MANUAL_WEB_MS = 30000
 
 # Sensor ultrassonico HC-SR04: TRIG no GPIO 1 e ECHO no GPIO 0.
 TRIG = Pin(1, Pin.OUT)
@@ -707,6 +711,7 @@ def acionar_manual(ligado):
         ultima_leitura_mag_manual = time.ticks_ms()
         falhas_leitura_mag_manual = 0
         alimentacao_manual_ativa = True
+        menu.manual_ativo = True
         emitir_bip()
         motor_horario()
         led.value(1)
@@ -720,13 +725,77 @@ def acionar_manual(ligado):
     parar_motor()
     led.value(0)
     alimentacao_manual_ativa = False
+    menu.manual_ativo = False
+    encerrar_controle_web()
     emitir_bip()
     print("Alimentacao manual encerrada. Deslocamento medido:",
           round(angulo_acumulado_manual, 1), "graus. Sem retorno.")
     return True
 
+inicio_manual_web_ms = None  # None = manual nao foi iniciado pela web
+
+
+def encerrar_controle_web():
+    global inicio_manual_web_ms
+    inicio_manual_web_ms = None
+
+
+def acionar_manual_web(ligado):
+    """Mesmo acionamento dos botoes, com tempo maximo para comandos remotos."""
+    global inicio_manual_web_ms
+    aceito = acionar_manual(ligado)
+    if ligado and aceito:
+        inicio_manual_web_ms = time.ticks_ms()
+    return aceito
+
+
+def verificar_parada_manual():
+    """Botao B fisico para o motor em qualquer tela; limita o manual via web."""
+    if not alimentacao_manual_ativa:
+        return
+    if menu.btn_b.value() == 0:
+        acionar_manual(False)
+    elif (inicio_manual_web_ms is not None and
+          time.ticks_diff(time.ticks_ms(), inicio_manual_web_ms) >= TEMPO_MAXIMO_MANUAL_WEB_MS):
+        print("Tempo maximo do manual via web atingido; parando o motor.")
+        acionar_manual(False)
+
+
+def status_web():
+    try:
+        ip = wlan_dispositivo.ifconfig()[0] if wlan_dispositivo else ""
+    except Exception:
+        ip = ""
+    distancia = ultima_distancia_cm
+    percentual = None
+    if distancia is not None:
+        # Estimativa linear simplificada; precisa ser calibrada para o reservatório.
+        percentual = 100 * (DISTANCIA_RACAO_VAZIA_CM - distancia) / (DISTANCIA_RACAO_VAZIA_CM - DISTANCIA_MIN_CM)
+        percentual = max(0, min(100, percentual))
+    return {
+        "distance_cm": distancia,
+        "food_percent": percentual,
+        "food_state": estado_nivel_racao,
+        "sensor_state": estado_nivel_racao,
+        "quantity": menu.quantidade_atual,
+        "motor_active": bool(alimentacao_manual_ativa or estado_auto == "girando"),
+        "manual_active": alimentacao_manual_ativa,
+        "auto_active": estado_auto != "inativo",
+        "device_time": "{:02d}:{:02d}:{:02d}".format(*obter_horario_local()),
+        "schedules": {k: list(horarios[k]) for k in menu.chaves_refeicao},
+        "ip": ip,
+        "magnetometer_ok": falhas_leitura_mag_auto < 10 and falhas_leitura_mag_manual < 10,
+        "led_on": bool(led.value()),
+        "buzzer_on": bool(buzzer.duty_u16()),
+    }
+
+wlan_dispositivo = None
+servidor_web = None
 
 def verificar_alimentacao():
+    if servidor_web is not None:
+        servidor_web.poll()
+    verificar_parada_manual()
     # Atualiza motor, posicao angular e nivel do reservatorio sem esperas longas.
     atualizar_mecanismo_alimentacao()
     atualizar_nivel_racao()
@@ -796,8 +865,20 @@ print("INICIANDO ALIMENTADOR AUTOMATICO")
 print("================================")
 
 try:
-    conectar_wifi()
+    wlan_dispositivo = conectar_wifi()
     sincronizar_ntp()
+    # O servidor abre depois do NTP, quando o loop ja consegue atende-lo.
+    servidor_web = web_api.Server(status_web, acionar_manual_web)
+    if servidor_web.sock:
+        endereco_ip = wlan_dispositivo.ifconfig()[0]
+        menu.endereco_ip = endereco_ip
+        print("Painel web: http://{}".format(endereco_ip))
+        oled.fill(0)
+        oled.text("PAINEL WEB", 24, 8)
+        oled.text("Acesse:", 36, 26)
+        oled.text(endereco_ip, (128 - len(endereco_ip) * 8) // 2, 42)
+        oled.show()
+        time.sleep_ms(3000)
     print("Sistema pronto.")
     menu_principal(
         callback_verificacao=verificar_alimentacao,
@@ -813,4 +894,6 @@ finally:
     parar_motor()
     led.value(0)
     buzzer.duty_u16(0)
+    if servidor_web is not None:
+        servidor_web.close()  # libera a porta 80 para a proxima execucao
     print("Motor e buzzer desligados.")

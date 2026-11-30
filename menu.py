@@ -54,6 +54,9 @@ horarios_edicao = {
 
 chaves_refeicao = ["Cafe", "Almoco", "Jantar"]
 quantidade_atual = "Medio"
+# Atualizados pelo main.py
+manual_ativo = False  # estado real do motor manual (botoes ou web)
+endereco_ip = ""      # endereco do painel web
 
 
 def ler_joystick_y():
@@ -188,11 +191,12 @@ def tela_quantidade(callback_verificacao=None):
 # =========================================================
 
 def tela_alimentacao_manual(callback_acionar_manual=None, callback_verificacao=None):
-    alimentando = False
-
     while True:
         if callback_verificacao:
             callback_verificacao()
+
+        # Reflete tambem o que foi iniciado ou parado pelo painel web.
+        alimentando = manual_ativo
 
         if ler_botao(btn_a):
             if not alimentando and callback_acionar_manual:
@@ -247,7 +251,10 @@ def menu_principal(callback_verificacao=None, callback_acionar_manual=None):
 
         for idx, opcao in enumerate(opcoes):
             indicador = ">" if idx == selecionado else " "
-            oled.text("{}{}".format(indicador, opcao), 5, 20 + idx * 13)
+            oled.text("{}{}".format(indicador, opcao), 5, 17 + idx * 12)
+
+        if endereco_ip:
+            oled.text(endereco_ip, (128 - len(endereco_ip) * 8) // 2, 56)
 
         oled.show()
 
